@@ -50,14 +50,13 @@ use crate::base::read::io::entry::ZipEntryReader;
 use crate::error::Result;
 use crate::error::ZipError;
 
-use crate::spec::consts::DATA_DESCRIPTOR_LENGTH;
 use crate::spec::consts::DATA_DESCRIPTOR_SIGNATURE;
 use crate::spec::consts::SIGNATURE_LENGTH;
+use crate::spec::header::ExtraField;
 #[cfg(feature = "tokio")]
 use crate::tokio::read::stream::Ready as TokioReady;
 
 use futures_lite::io::AsyncBufRead;
-use futures_lite::io::AsyncBufReadExt;
 use futures_lite::io::AsyncReadExt;
 
 #[cfg(feature = "tokio")]
@@ -70,7 +69,7 @@ use super::io::entry::WithoutEntry;
 pub struct Ready<R>(R);
 
 /// A type which encodes that [`ZipFileReader`] is currently reading an entry.
-pub struct Reading<'a, R, E>(ZipEntryReader<'a, R, E>, bool);
+pub struct Reading<'a, R, E>(ZipEntryReader<'a, R, E>, bool, bool);
 
 /// A ZIP reader which acts over a non-seekable source.
 ///
@@ -95,9 +94,10 @@ where
         };
 
         let length = if entry.data_descriptor { u64::MAX } else { entry.compressed_size };
+        let zip64 = has_zip64_extra(&entry.extra_fields);
         let reader = ZipEntryReader::new_with_owned(self.0 .0, entry.compression, length);
 
-        Ok(Some(ZipFileReader(Reading(reader, entry.data_descriptor))))
+        Ok(Some(ZipFileReader(Reading(reader, entry.data_descriptor, zip64))))
     }
 
     /// Opens the next entry for reading if the central directory hasn’t yet been reached.
@@ -108,10 +108,11 @@ where
         };
 
         let length = if entry.data_descriptor { u64::MAX } else { entry.compressed_size };
+        let zip64 = has_zip64_extra(&entry.extra_fields);
         let reader = ZipEntryReader::new_with_owned(self.0 .0, entry.compression, length);
         let data_descriptor = entry.data_descriptor;
 
-        Ok(Some(ZipFileReader(Reading(reader.into_with_entry_owned(entry), data_descriptor))))
+        Ok(Some(ZipFileReader(Reading(reader.into_with_entry_owned(entry), data_descriptor, zip64))))
     }
 
     /// Consumes the `ZipFileReader` returning the original `reader`
@@ -155,7 +156,7 @@ where
 
         // Has data descriptor.
         if self.0 .1 {
-            consume_data_descriptor(&mut inner).await?;
+            consume_data_descriptor(&mut inner, self.0 .2).await?;
         }
 
         Ok(ZipFileReader(Ready(inner)))
@@ -168,48 +169,42 @@ where
 
         // Has data descriptor.
         if self.0 .1 {
-            consume_data_descriptor(&mut inner).await?;
+            consume_data_descriptor(&mut inner, self.0 .2).await?;
         }
 
         Ok(ZipFileReader(Ready(inner)))
     }
 }
 
-async fn consume_data_descriptor<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<()> {
-    let mut descriptor: [u8; DATA_DESCRIPTOR_LENGTH] = [0; DATA_DESCRIPTOR_LENGTH];
-    reader.read_exact(&mut descriptor).await?;
-
-    if descriptor[0..SIGNATURE_LENGTH] == DATA_DESCRIPTOR_SIGNATURE.to_le_bytes() {
-        let mut tail: [u8; SIGNATURE_LENGTH] = [0; SIGNATURE_LENGTH];
-        reader.read_exact(&mut tail).await?;
-    }
-
-    // ZIP64 data descriptors use 8-byte size fields instead of 4-byte (ZIP32).
-    // After consuming what looks like a ZIP32 descriptor (12 or 16 bytes), peek at the next
-    // 4 bytes. If they are NOT a recognised ZIP section signature, we are still inside a
-    // ZIP64 descriptor and must consume 8 more bytes to realign the stream.
-    if !next_is_zip_signature(reader).await? {
-        let mut zip64_extra: [u8; 8] = [0; 8];
-        reader.read_exact(&mut zip64_extra).await?;
-    }
-
-    Ok(())
+fn has_zip64_extra(fields: &[ExtraField]) -> bool {
+    fields.iter().any(|f| matches!(f, ExtraField::Zip64ExtendedInformation(_)))
 }
 
-/// Returns `true` if the next 4 bytes in the buffer look like a known ZIP section signature,
-/// without consuming any bytes from the reader.
-async fn next_is_zip_signature<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<bool> {
-    let buf = reader.fill_buf().await?;
-    if buf.len() < 4 {
-        return Ok(true);
+/// Consumes the data descriptor that follows an entry written with the
+/// data-descriptor flag.
+///
+/// Layout (per APPNOTE 4.3.9):
+/// - Optional 4-byte signature: 0x08074b50
+/// - CRC-32: 4 bytes
+/// - Compressed size: 4 bytes (ZIP32) or 8 bytes (ZIP64)
+/// - Uncompressed size: 4 bytes (ZIP32) or 8 bytes (ZIP64)
+///
+/// `zip64` must be true when the entry's local file header carried a
+/// Zip64ExtendedInformation extra field.
+async fn consume_data_descriptor<R: AsyncBufRead + Unpin>(reader: &mut R, zip64: bool) -> Result<()> {
+    let mut head: [u8; SIGNATURE_LENGTH] = [0; SIGNATURE_LENGTH];
+    reader.read_exact(&mut head).await?;
+
+    if head == DATA_DESCRIPTOR_SIGNATURE.to_le_bytes() {
+        // Real signature; skip CRC field on the next read below.
+        let mut crc: [u8; 4] = [0; 4];
+        reader.read_exact(&mut crc).await?;
     }
-    let sig = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    Ok(matches!(
-        sig,
-        0x04034b50 | // Local file header
-        0x02014b50 | // Central directory header
-        0x06054b50 | // End of central directory record
-        0x06064b50 | // ZIP64 end of central directory record
-        0x07064b50   // ZIP64 end of central directory locator
-    ))
+    // else: head was the CRC itself, already consumed.
+
+    let size_bytes: usize = if zip64 { 8 } else { 4 };
+    let mut sizes = vec![0u8; size_bytes * 2];
+    reader.read_exact(&mut sizes).await?;
+
+    Ok(())
 }
