@@ -57,6 +57,7 @@ use crate::spec::consts::SIGNATURE_LENGTH;
 use crate::tokio::read::stream::Ready as TokioReady;
 
 use futures_lite::io::AsyncBufRead;
+use futures_lite::io::AsyncBufReadExt;
 use futures_lite::io::AsyncReadExt;
 
 #[cfg(feature = "tokio")]
@@ -183,5 +184,32 @@ async fn consume_data_descriptor<R: AsyncBufRead + Unpin>(reader: &mut R) -> Res
         reader.read_exact(&mut tail).await?;
     }
 
+    // ZIP64 data descriptors use 8-byte size fields instead of 4-byte (ZIP32).
+    // After consuming what looks like a ZIP32 descriptor (12 or 16 bytes), peek at the next
+    // 4 bytes. If they are NOT a recognised ZIP section signature, we are still inside a
+    // ZIP64 descriptor and must consume 8 more bytes to realign the stream.
+    if !next_is_zip_signature(reader).await? {
+        let mut zip64_extra: [u8; 8] = [0; 8];
+        reader.read_exact(&mut zip64_extra).await?;
+    }
+
     Ok(())
+}
+
+/// Returns `true` if the next 4 bytes in the buffer look like a known ZIP section signature,
+/// without consuming any bytes from the reader.
+async fn next_is_zip_signature<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<bool> {
+    let buf = reader.fill_buf().await?;
+    if buf.len() < 4 {
+        return Ok(true);
+    }
+    let sig = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    Ok(matches!(
+        sig,
+        0x04034b50 | // Local file header
+        0x02014b50 | // Central directory header
+        0x06054b50 | // End of central directory record
+        0x06064b50 | // ZIP64 end of central directory record
+        0x07064b50   // ZIP64 end of central directory locator
+    ))
 }
